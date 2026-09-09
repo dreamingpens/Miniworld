@@ -165,6 +165,12 @@ For interactive control, run `./scripts/manual_control.py --env-name
 MiniWorld-MovingBlockWorld-v0 --num-agents 4`; use number keys `1`–`4` to
 choose which agent the arrow keys control.
 
+For the static-scene WAN 2.2 experiment, run
+`./scripts/multi-agent-static-with-cctv-dataset.sh`. It retains randomized
+scene layouts and textures but passes `--blocks-static`, so only agents move.
+The `agent_robot` mesh used by this recipe has a protruding conical eye, making
+its facing direction visible from side and corner-camera views.
+
 There is also a script to run automated tests (`run_tests.py`) and a script to gather performance metrics (`benchmark.py`).
 
 ### Offscreen Rendering (Clusters and Colab)
