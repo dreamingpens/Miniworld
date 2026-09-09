@@ -6,13 +6,14 @@ set -eu
 NUM_WORKERS="${NUM_WORKERS:-12}"
 OUTPUT_ROOT="${OUTPUT_ROOT:-./out/multi_512_static_dataset}"
 BLOCK_SIZE="${BLOCK_SIZE:-100}"
+PYTHON_BIN="${PYTHON_BIN:-.venv/bin/python}"
 
 generate_split() (
     split_name="$1"
     num_videos="$2"
     base_seed="$3"
 
-    .venv/bin/python -m scripts.generate_videos_batch \
+    "${PYTHON_BIN}" -m scripts.generate_videos_batch \
         --env-name MiniWorld-MovingBlockWorld-v0 \
         --dataset-root "${OUTPUT_ROOT}/${split_name}" \
         --num-videos "${num_videos}" \
