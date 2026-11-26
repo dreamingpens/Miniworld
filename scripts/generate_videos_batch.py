@@ -103,6 +103,11 @@ def main():
     parser.add_argument("--num-processes", type=int, default=4)
     parser.add_argument("--file-digits", type=int, default=4, help="zero-pad width for filenames inside each block")
     parser.add_argument(
+        "--item-directories",
+        action="store_true",
+        help="write each episode as <block>/<item>/multi_* instead of <block>/<item>_*",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=None,
@@ -141,7 +146,14 @@ def main():
         block_dir = ds_root / f"{block_id}"
         block_dir.mkdir(parents=True, exist_ok=True)
         stem = str(item_id).zfill(file_digits)
-        out_prefix = str(block_dir / stem)
+        if args.item_directories:
+            item_dir = block_dir / stem
+            item_dir.mkdir(parents=True, exist_ok=True)
+            # Multi-agent generation interprets --out-prefix as an episode
+            # directory and writes multi_* inside it.
+            out_prefix = str(item_dir)
+        else:
+            out_prefix = str(block_dir / stem)
 
         # Build command; ensure we do not duplicate out-prefix
         cmd = [
