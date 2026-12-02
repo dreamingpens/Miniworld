@@ -440,6 +440,13 @@ class MovingBlockWorld(PutNext, utils.EzPickle):
         px, _, pz = pos
         pos = np.array([px, 0, pz])
 
+        # Pickup and carried-object turns can jump entirely past a wall segment.
+        # This environment is one rectangle; a collision-free destination must
+        # remain inside it, even when it no longer intersects the wall itself.
+        if (px - radius < 0 or pz - radius < 0
+                or px + radius > self.size or pz + radius > self.size):
+            return True
+
         # Walls
         if intersect_circle_segs(pos, radius, self.wall_segs):
             return True

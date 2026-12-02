@@ -424,307 +424,291 @@ class DoNothingPolicy:
 
 
 class BlockMoverPolicy:
-    """
-    Block mover with clear phases:
-      1) select_block -> choose the block to move
-      2) plan_to_block -> compute axis-aligned approach pose (same x or z, facing the block)
-      3) move_to_block -> execute the plan (turn/forward only)
-      4) pickup -> issue pickup
-      5) plan_to_target -> pick empty target and compute agent pose that will drop block in front
-      6) move_to_target -> execute plan
-      7) drop -> issue drop, then repeat
+    """Seeded, collision-aware pickup/carry/drop policy for fixed-step motion.
+
+    BFS starts at the true pose, not at a room-aligned grid point. Plans are
+    cached, but each next action and its observed result are checked again.
+    Static boxes, 90-degree turns, and no grid snapping are the intended setup.
     """
 
     def __init__(self, env: gym.Env):
         self.env = env.unwrapped
         self.rng = self.env.np_random
-        # Ensure collisions are enforced (needed for pickup/drop/intersections)
-        if hasattr(self.env, "agent_box_allow_overlap"):
-            self.env.agent_box_allow_overlap = False
-        if hasattr(self.env, "box_allow_overlap"):
-            self.env.box_allow_overlap = False
-        # Cached step sizes
-        self.turn_step_rad = float(self.env.params.get_max("turn_step")) * math.pi / 180.0
-        self.fwd_step = float(self.env.max_forward_step)
-        # State
+        self.env.agent_box_allow_overlap = False
+        self.env.box_allow_overlap = False
+        self.fwd_step = float(self.env.params.sample(None, "forward_step"))
+        self.turn_step_rad = math.radians(float(self.env.params.sample(None, "turn_step")))
+        self.drift = float(self.env.params.sample(None, "forward_drift"))
         self.phase = "select_block"
         self.block: Optional[Box] = None
-        self.target_pos: Optional[tuple] = None  # (x,z) for drop
+        self.target_pos: Optional[tuple] = None
+        self.approach_pose: Optional[tuple] = None
         self.plan_actions: list[int] = []
-        self.approach_pose: Optional[tuple] = None  # (x,z,dir_rad)
+        self._plan_poses = []
+        self._pending = None
+        self._source_pos = None
+        self._carry_start = None
+        self._carry_agent_start = None
+        self._last_block = None
+        self._rejected = {}
+        self._retry_at = 0
+        self._max_nodes = 12000
 
-    # -------- helpers --------
-    def _quantize(self, dir_rad: float) -> float:
-        s = self.turn_step_rad
-        return (round((dir_rad % (2 * math.pi)) / s) * s) % (2 * math.pi)
+    def _pose(self):
+        agent = self.env.agent  # The multi-agent runner rebinds this per policy.
+        return (float(agent.pos[0]), float(agent.pos[2]), float(agent.dir))
 
-    def _turn_steps_to(self, desired: float) -> list:
-        a = self.env.actions
-        curr = float(self.env.agent.dir)
-        step = self.turn_step_rad
-        c = self._quantize(curr)
-        d = self._quantize(desired)
-        diff = (d - c + math.pi) % (2 * math.pi) - math.pi
-        n = int(round(abs(diff) / step))
-        if n == 0:
-            return []
-        act = a.turn_left if diff > 0 else a.turn_right
-        return [act] * n
+    @staticmethod
+    def _key(pose):
+        x, z, heading = pose
+        # Rounding merges floating-point noise only; it never moves a BFS node.
+        return (round(x, 6), round(z, 6), round(math.degrees(heading), 6) % 360)
 
-    def _forward_safe_from(self, x: float, z: float, dir_rad: float, carrying: Optional[Box]) -> bool:
+    @staticmethod
+    def _same_pose(left, right):
+        angle = (left[2] - right[2] + math.pi) % (2 * math.pi) - math.pi
+        return math.hypot(left[0] - right[0], left[1] - right[1]) < 1e-5 and abs(angle) < 1e-5
+
+    def _probe(self, pose, carrying, action, candidates=()):
+        """Query a hypothetical pose, restoring all touched state on every exit.
+
+        Use the actual movement methods: swept motion tests the agent against
+        the box's OLD position, while turns test only the new carry position.
+        Ignoring the carried box, or moving it before the sweep, is not equivalent.
+        No step, rendering, parameter sampling, or world-time update occurs here.
+        """
         agent = self.env.agent
-        nx = x + math.cos(dir_rad) * self.fwd_step
-        nz = z - math.sin(dir_rad) * self.fwd_step
-        pos = agent.pos.copy()
-        d = float(agent.dir)
-        # simulate next pose
-        agent.pos[0] = nx
-        agent.pos[2] = nz
-        agent.dir = dir_rad
-        blocked = bool(self.env.intersect(agent, agent.pos, agent.radius))
-        if not blocked and carrying is not None:
-            cpos = self.env._get_carry_pos(agent.pos, carrying)
-            blocked = bool(self.env.intersect(carrying, cpos, carrying.radius))
-        # restore
-        agent.pos[:] = pos
-        agent.dir = d
-        return not blocked
-
-    def _build_axis_plan_from_current(self, tx: float, tz: float, tdir: float, carrying: Optional[Box]) -> Optional[list]:
         a = self.env.actions
-        plan: list = []
-        # local sim
-        ax = float(self.env.agent.pos[0])
-        az = float(self.env.agent.pos[2])
-        ad = float(self.env.agent.dir)
-        eps = max(0.25 * self.fwd_step, 1e-3)
+        old_pos, old_dir, old_carrying = agent.pos, agent.dir, agent.carrying
+        old_pose = self._pose()
+        if carrying is not None:
+            box_pos, box_dir = carrying.pos, carrying.dir
+        try:
+            agent.pos = old_pos.copy()
+            agent.pos[0], agent.pos[2], agent.dir = pose
+            agent.carrying = carrying
+            if carrying is not None:
+                carrying.pos = (
+                    box_pos.copy() if self._same_pose(pose, old_pose)
+                    else self.env._get_carry_pos(agent.pos, carrying, agent=agent)
+                )
+                carrying.dir = agent.dir
 
-        def sim_turns(des: float, p: list, x: float, z: float, d: float) -> tuple:
-            turns = self._turn_steps_to(des)
-            for t in turns:
-                p.append(t)
-                d = (d + (self.turn_step_rad if t == a.turn_left else -self.turn_step_rad)) % (2 * math.pi)
-            return x, z, d
-
-        def sim_forward_many(dist: float, heading: float, p: list, x: float, z: float, d: float) -> tuple:
-            steps = int(math.ceil(dist / self.fwd_step))
-            for _ in range(max(0, steps)):
-                if not self._forward_safe_from(x, z, heading, carrying):
+            if action == a.pickup:
+                test_pos = agent.pos + agent.dir_vec * (1.5 * agent.radius)
+                ent = self.env.intersect(agent, test_pos, 1.2 * agent.radius)
+                if not isinstance(ent, Box) or ent not in candidates or ent.is_static:
                     return None
-                p.append(a.move_forward)
-                x += math.cos(heading) * self.fwd_step
-                z -= math.sin(heading) * self.fwd_step
-            return (x, z, d)
+                if self.env.intersect(agent, agent.pos, agent.radius):
+                    return None
+                carry_pos = self.env._get_carry_pos(agent.pos, ent, agent=agent)
+                if self.env.intersect(ent, carry_pos, ent.radius):
+                    return None
+                return ent
 
-        # Try two orders: X then Z, or Z then X
-        for order in [(True, False), (False, True)]:
-            p = []
-            x, z, d = ax, az, ad
-            ok = True
-            if order[0]:
-                # move along X
-                dir_x = 0.0 if (tx - x) >= 0 else math.pi
-                x, z, d = sim_turns(dir_x, p, x, z, d)
-                res = sim_forward_many(abs(tx - x), d, p, x, z, d)
-                if res is None:
-                    ok = False
-                else:
-                    x, z, d = res
-            if ok and order[1]:
-                # move along Z
-                dir_z = math.pi / 2.0 if (tz - z) < 0 else -math.pi / 2.0
-                x, z, d = sim_turns(dir_z, p, x, z, d)
-                res = sim_forward_many(abs(tz - z), d, p, x, z, d)
-                if res is None:
-                    ok = False
-                else:
-                    x, z, d = res
-            if ok:
-                # final face
-                x, z, d = sim_turns(tdir, p, x, z, d)
-                return p
-        return None
+            if action == a.drop:
+                if carrying is None:
+                    return None
+                # Drop acts on the existing box position, not an arbitrary target.
+                pos = carrying.pos.copy()
+                pos[1] = 0.0
+                if self.env.intersect(agent, agent.pos, agent.radius):
+                    return None
+                if self.env.intersect(carrying, pos, carrying.radius):
+                    return None
+                return (float(pos[0]), float(pos[2]))
 
-    def _bfs_plan_to_goal(self, is_goal_fn, carrying: Optional[Box]) -> Optional[list]:
-        """Grid BFS over (gx,gz,heading_idx) with actions {turn_left, turn_right, move_forward}."""
-        a = self.env.actions
-        step = self.fwd_step
-        turn_step = self.turn_step_rad
-        # Quantizers
-        def qpos(x, x0): return int(round((x - x0) / step))
-        def qdir(d): return int(round((d % (2 * math.pi)) / turn_step)) % max(1, int(round(2 * math.pi / turn_step)))
-        # Start
-        sx = float(self.env.agent.pos[0]); sz = float(self.env.agent.pos[2]); sd = float(self.env.agent.dir)
-        x0 = float(self.env.min_x); z0 = float(self.env.min_z)
-        s_key = (qpos(sx, x0), qpos(sz, z0), qdir(sd))
+            if action in (a.move_forward, a.move_back):
+                distance = self.fwd_step if action == a.move_forward else -self.fwd_step
+                ok = self.env.move_agent(distance, self.drift, agent=agent)
+            else:
+                angle = math.degrees(self.turn_step_rad)
+                ok = self.env.turn_agent(angle if action == a.turn_left else -angle, agent=agent)
+            return self._pose() if ok else None
+        finally:
+            agent.pos, agent.dir, agent.carrying = old_pos, old_dir, old_carrying
+            if carrying is not None:
+                carrying.pos, carrying.dir = box_pos, box_dir
+
+    def _available_blocks(self):
+        held = {agent.carrying for agent in self.env.agents if agent.carrying is not None}
+        return [ent for ent in self.env.entities
+                if isinstance(ent, Box) and not ent.is_static and ent not in held]
+
+    def _far_enough(self, pos, pose):
+        # Neither the pickup offset nor a turn in place counts as transport.
+        origins = ((pos, self._source_pos), (pos, self._carry_start),
+                   (pose, self._carry_agent_start))
+        return all(origin is not None and math.hypot(point[0] - origin[0], point[1] - origin[1]) >= 2.0
+                   for point, origin in origins)
+
+    def _search(self, carrying, candidates):
         from collections import deque
-        Q = deque([s_key])
-        parent = {s_key: None}
-        parent_act = {}
-        nodes = 0
-        max_nodes = 20000
-        # Helper to reconstruct plan
-        def reconstruct(key):
-            seq = []
-            cur = key
-            while parent[cur] is not None:
-                seq.append(parent_act[cur])
-                cur = parent[cur]
-            seq.reverse()
-            return seq
-        while Q:
-            key = Q.popleft()
-            nodes += 1
-            if nodes > max_nodes:
-                break
-            gx, gz, hk = key
-            # Map back to pose
-            x = x0 + gx * step
-            z = z0 + gz * step
-            d = hk * turn_step
-            # Goal test in continuous coords
-            if is_goal_fn(x, z, d):
-                return reconstruct(key)
-            # Neighbors: turns
-            for act, nhk in ((a.turn_left, (hk + 1) % int(round(2 * math.pi / turn_step))),
-                             (a.turn_right, (hk - 1) % int(round(2 * math.pi / turn_step)))):
-                nkey = (gx, gz, nhk)
-                if nkey in parent:
+
+        a = self.env.actions
+        start = self._pose()
+        start_key = self._key(start)
+        queue = deque([start_key])
+        poses = {start_key: start}
+        parents = {start_key: None}
+        goals = []
+        drop_positions = set()
+        actions = (a.move_forward, a.turn_left, a.turn_right, a.move_back)
+        expanded = 0
+        while queue and expanded < self._max_nodes:
+            key = queue.popleft()
+            pose = poses[key]
+            expanded += 1
+            if carrying is None:
+                goal = self._probe(pose, None, a.pickup, candidates)
+                if goal is not None and (goal, key) not in self._rejected:
+                    goals.append((key, goal))
+                    break
+            else:
+                goal = self._probe(pose, carrying, a.drop)
+                if goal is not None and self._far_enough(goal, pose):
+                    location = (round(goal[0], 6), round(goal[1], 6))
+                    if location not in drop_positions:
+                        drop_positions.add(location)
+                        goals.append((key, goal))
+                    # Random choice from a bounded set of reachable drop sites,
+                    # rather than repeated searches for arbitrary empty points.
+                    if len(goals) >= 32:
+                        break
+            for act in actions:
+                next_pose = self._probe(pose, carrying, act)
+                if next_pose is None:
                     continue
-                parent[nkey] = key
-                parent_act[nkey] = act
-                Q.append(nkey)
-            # Forward
-            nd = d
-            nx = x + math.cos(nd) * step
-            nz = z - math.sin(nd) * step
-            # Bounds
-            if not (self.env.min_x <= nx <= self.env.max_x and self.env.min_z <= nz <= self.env.max_z):
-                continue
-            # Collision
-            if not self._forward_safe_from(x, z, nd, carrying):
-                continue
-            nkey = (qpos(nx, x0), qpos(nz, z0), qdir(nd))
-            if nkey in parent:
-                continue
-            parent[nkey] = key
-            parent_act[nkey] = a.move_forward
-            Q.append(nkey)
-        return None
+                x, z, _ = next_pose
+                if not (self.env.min_x <= x <= self.env.max_x and self.env.min_z <= z <= self.env.max_z):
+                    continue
+                next_key = self._key(next_pose)
+                if next_key in parents or len(parents) >= self._max_nodes:
+                    continue
+                poses[next_key] = next_pose
+                parents[next_key] = (key, int(act))
+                queue.append(next_key)
+        if not goals:
+            return False
+        key, goal = goals[0] if carrying is None else goals[int(self.rng.integers(len(goals)))]
+        final_pose = poses[key]
+        plan, path = [], []
+        while parents[key] is not None:
+            previous, act = parents[key]
+            plan.append(act)
+            path.append(poses[key])
+            key = previous
+        self.plan_actions = plan[::-1]
+        self._plan_poses = path[::-1]
+        if carrying is None:
+            self.block = goal
+            self.approach_pose = final_pose
+            self.phase = "move_to_block"
+        else:
+            self.target_pos = goal
+            self.phase = "move_to_target"
+        return True
 
-    def _choose_block(self) -> Optional[Box]:
-        blocks = [e for e in self.env.entities if isinstance(e, Box)]
-        if not blocks:
-            return None
-        return blocks[0] if len(blocks) == 1 else blocks[int(self.rng.integers(0, len(blocks)))]
+    def _clear_plan(self):
+        self.plan_actions = []
+        self._plan_poses = []
+        self.target_pos = None
+        self.approach_pose = None
+        self.phase = "plan_to_target" if self.env.agent.carrying is not None else "select_block"
 
-    def _choose_drop_target(self, carrying: Box) -> Optional[tuple]:
-        # Sample random empty locations
-        min_x = float(self.env.min_x + 1.0)
-        max_x = float(self.env.max_x - 1.0)
-        min_z = float(self.env.min_z + 1.0)
-        max_z = float(self.env.max_z - 1.0)
-        for _ in range(64):
-            x = float(self.rng.uniform(min_x, max_x))
-            z = float(self.rng.uniform(min_z, max_z))
-            # Check block footprint free
-            pos = np.array([x, 0.0, z], dtype=float)
-            if self.env.intersect(carrying, pos, carrying.radius):
-                continue
-            return (x, z)
-        return None
+    def _observe_result(self, step_idx):
+        if self._pending is None:
+            return
+        act, expected_pose, expected_box = self._pending
+        self._pending = None
+        a = self.env.actions
+        carrying = self.env.agent.carrying
+        if act == a.pickup:
+            self._clear_plan()
+            if carrying is expected_box:
+                self._carry_start = (float(carrying.pos[0]), float(carrying.pos[2]))
+                self._carry_agent_start = self._pose()[:2]
+            else:
+                # A failed pickup must trigger a new approach, not repeated pickup.
+                self._rejected[(expected_box, self._key(expected_pose))] = step_idx + 32
+                self.block = None
+        elif act == a.drop:
+            self._clear_plan()
+            if carrying is None:
+                self._last_block = expected_box
+                self.block = None
+                self._source_pos = self._carry_start = self._carry_agent_start = None
+        elif carrying is not expected_box or not self._same_pose(self._pose(), expected_pose):
+            self._clear_plan()
 
     def action(self, step_idx: int) -> int:
         a = self.env.actions
         agent = self.env.agent
-
-        if self.phase == "select_block":
-            self.block = self._choose_block()
-            if self.block is None:
-                return a.pickup
-            self.phase = "plan_to_block"
-            return a.pickup
-
-        if self.phase == "plan_to_block":
-            b = self.block
-            assert b is not None
-            standoff = float(agent.radius + b.radius + 0.25 * self.fwd_step)
-            bx = float(b.pos[0]); bz = float(b.pos[2])
-            candidates = [
-                (bx - standoff, bz, 0.0),                 # West of block, face +X
-                (bx + standoff, bz, math.pi),             # East, face -X
-                (bx, bz - standoff, math.pi / 2.0),       # North, face +Z
-                (bx, bz + standoff, -math.pi / 2.0),      # South, face -Z
-            ]
-            for tx, tz, tdir in candidates:
-                # Try simple axis plan first
-                plan = self._build_axis_plan_from_current(tx, tz, tdir, None)
-                if not plan:
-                    # Fallback BFS with relaxed goal: same x or z as block (within 0.5*step) and dist <= 1.5, facing toward block
-                    def goal_fn(x, z, d):
-                        same_x = abs(x - bx) <= 0.5 * self.fwd_step
-                        same_z = abs(z - bz) <= 0.5 * self.fwd_step
-                        facing_ok = abs(((self._quantize(self._dir_to(bx, bz)) - self._quantize(d)) + math.pi) % (2*math.pi) - math.pi) <= (self.turn_step_rad * 0.5 + 1e-6)
-                        dist_ok = math.hypot(bx - x, bz - z) <= 1.5
-                        return (same_x or same_z) and facing_ok and dist_ok
-                    plan = self._bfs_plan_to_goal(goal_fn, None)
-                if plan:
-                    self.plan_actions = plan
-                    self.approach_pose = (tx, tz, tdir)
-                    self.phase = "move_to_block"
-                    return a.pickup
-            # If none feasible, rotate to change heading then retry next step
-            return a.turn_left
-
-        if self.phase == "move_to_block":
-            if self.plan_actions:
-                return int(self.plan_actions.pop(0))
-            # Reached approach pose; pickup next
-            self.phase = "pickup"
-            return a.pickup
-
-        if self.phase == "pickup":
-            self.phase = "plan_to_target"
-            return a.pickup
-
-        if self.phase == "plan_to_target":
-            carrying = agent.carrying
-            if carrying is None:
-                # If pickup failed yet, try again
-                return a.pickup
-            drop = self._choose_drop_target(carrying)
-            if drop is None:
-                return a.turn_right
-            tx, tz = drop
-            # Choose a cardinal facing so block drops at (tx,tz)
-            headings = [0.0, math.pi/2.0, math.pi, -math.pi/2.0]
-            for h in headings:
-                # Compute agent pose that will place block in front
-                d = float(agent.radius + carrying.radius + self.fwd_step) * 1.05
-                ax = tx - math.cos(h) * d
-                az = tz + math.sin(h) * d
-                plan = self._build_axis_plan_from_current(ax, az, h, carrying)
-                if plan:
-                    self.plan_actions = plan
-                    self.target_pos = (tx, tz)
-                    self.phase = "move_to_target"
-                    return a.pickup
-            return a.turn_right
-
-        if self.phase == "move_to_target":
-            if self.plan_actions:
-                return int(self.plan_actions.pop(0))
-            self.phase = "drop"
-            return a.pickup
-
-        if self.phase == "drop":
-            # Drop the block in front
-            self.phase = "select_block"
+        self.env.agent_box_allow_overlap = False
+        self.env.box_allow_overlap = False
+        self._observe_result(step_idx)
+        self._rejected = {key: until for key, until in self._rejected.items() if until > step_idx}
+        carrying = agent.carrying
+        if carrying is not None and not isinstance(carrying, Box):
+            # Do not manipulate non-box objects, even if another controller picked one up.
+            self._clear_plan()
+            return int(a.do_nothing)
+        if carrying is not None and (self.block is not carrying or self._carry_start is None):
+            self._clear_plan()
+            self.block = carrying
+            self._source_pos = self._carry_start = (float(carrying.pos[0]), float(carrying.pos[2]))
+            self._carry_agent_start = self._pose()[:2]
+        if carrying is None and self.phase in ("plan_to_target", "move_to_target", "drop"):
+            self._clear_plan()
             self.block = None
-            self.target_pos = None
-            return a.drop if agent.carrying is not None else a.pickup
+            self._source_pos = self._carry_start = self._carry_agent_start = None
+        if step_idx < self._retry_at:
+            return int(a.do_nothing)
 
-        return a.pickup
+        # At most one search per call; a normal execution step only probes its
+        # next action. Failed full searches have a cooldown instead of running
+        # thousands of collision queries again on every frame.
+        if self.phase in ("select_block", "plan_to_target"):
+            candidates = self._available_blocks() if carrying is None else []
+            if len(candidates) > 1 and self._last_block in candidates:
+                candidates.remove(self._last_block)
+            if (carrying is None and not candidates) or not self._search(carrying, candidates):
+                self._retry_at = step_idx + 16
+                self._last_block = None
+                return int(a.do_nothing)
+
+        if carrying is None and self.block not in self._available_blocks():
+            self._clear_plan()
+            return int(a.do_nothing)
+        if self.plan_actions:
+            act = self.plan_actions[0]
+            predicted = self._probe(self._pose(), carrying, act)
+            if predicted is None or not self._same_pose(predicted, self._plan_poses[0]):
+                self._clear_plan()
+                return int(a.do_nothing)
+            self.plan_actions.pop(0)
+            self._plan_poses.pop(0)
+            self._pending = (act, predicted, carrying)
+            return int(act)
+
+        if carrying is None:
+            pose = self._pose()
+            if self._probe(pose, None, a.pickup, [self.block]) is not self.block:
+                self._clear_plan()
+                return int(a.do_nothing)
+            self._source_pos = (float(self.block.pos[0]), float(self.block.pos[2]))
+            self.phase = "pickup"
+            self._pending = (a.pickup, pose, self.block)
+            return int(a.pickup)
+
+        drop_pos = self._probe(self._pose(), carrying, a.drop)
+        if (drop_pos is None or not self._far_enough(drop_pos, self._pose()) or self.target_pos is None
+                or math.hypot(drop_pos[0] - self.target_pos[0], drop_pos[1] - self.target_pos[1]) > 1e-5):
+            self._clear_plan()
+            return int(a.do_nothing)
+        self.phase = "drop"
+        self._pending = (a.drop, self._pose(), carrying)
+        return int(a.drop)
 
 
 

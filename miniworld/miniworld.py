@@ -671,18 +671,30 @@ class MiniWorldEnv(gym.Env):
         """
 
         agent = self.agent if agent is None else agent
-        next_pos = agent.pos + agent.dir_vec * fwd_dist + agent.right_vec * fwd_drift
+        displacement = agent.dir_vec * fwd_dist + agent.right_vec * fwd_drift
+        next_pos = agent.pos + displacement
 
-        if self.intersect(agent, next_pos, agent.radius):
-            return False
-
+        # Check the swept path rather than only the destination. A large discrete
+        # step can otherwise tunnel completely through a thin wall and leave the
+        # agent outside the room before collision is evaluated again.
+        distance = float(np.linalg.norm(displacement[[0, 2]]))
+        max_substep = max(float(agent.radius) * 0.5, 1e-3)
+        num_substeps = max(1, int(math.ceil(distance / max_substep)))
         carrying = agent.carrying
-        if carrying:
-            next_carrying_pos = self._get_carry_pos(next_pos, carrying, agent=agent)
-
-            if self.intersect(carrying, next_carrying_pos, carrying.radius):
+        next_carrying_pos = None
+        for step_idx in range(1, num_substeps + 1):
+            candidate = agent.pos + displacement * (step_idx / num_substeps)
+            if self.intersect(agent, candidate, agent.radius):
                 return False
+            if carrying:
+                candidate_carrying_pos = self._get_carry_pos(
+                    candidate, carrying, agent=agent
+                )
+                if self.intersect(carrying, candidate_carrying_pos, carrying.radius):
+                    return False
+                next_carrying_pos = candidate_carrying_pos
 
+        if carrying:
             carrying.pos = next_carrying_pos
 
         agent.pos = next_pos
@@ -736,8 +748,12 @@ class MiniWorldEnv(gym.Env):
             test_pos = agent.pos + agent.dir_vec * 1.5 * agent.radius
             ent = self.intersect(agent, test_pos, 1.2 * agent.radius)
             if not agent.carrying and isinstance(ent, Entity) and not ent.is_static:
-                # Agents are physical entities but cannot be picked up.
-                if ent not in self.agents:
+                # Agents cannot be picked up, and an object has only one owner.
+                # Actions are applied sequentially, so check ownership here even
+                # when multiple policies selected the same box before this step.
+                if ent not in self.agents and not any(
+                    other.carrying is ent for other in self.agents
+                ):
                     agent.carrying = ent
 
         elif action == self.actions.drop:
