@@ -7,6 +7,7 @@ from miniworld.envs.maze import Maze, MazeS2, MazeS3, MazeS3Fast
 from miniworld.envs.oneroom import OneRoom, OneRoomS6, OneRoomS6Fast
 from miniworld.envs.pickupobjects import PickupObjects
 from miniworld.envs.putnext import PutNext
+from miniworld.envs.far_cctv_walk import FarCctvWalk
 from miniworld.envs.moving_blockworld import MovingBlockWorld
 from miniworld.envs.roomobjects import RoomObjects
 from miniworld.envs.sidewalk import Sidewalk
@@ -29,6 +30,7 @@ __all__ = [
     "OneRoomS6Fast",
     "PickupObjects",
     "PutNext",
+    "FarCctvWalk",
     "MovingBlockWorld",
     "RoomObjects",
     "Sidewalk",
@@ -161,4 +163,9 @@ gym.register(
 gym.register(
     id="MiniWorld-YMazeRight-v0",
     entry_point="miniworld.envs.ymaze:YMazeRight",
+)
+
+gym.register(
+    id="MiniWorld-FarCctvWalk-v0",
+    entry_point="miniworld.envs.far_cctv_walk:FarCctvWalk",
 )
